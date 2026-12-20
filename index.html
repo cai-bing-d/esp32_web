@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>智能家居语音控制 - Web 控制台</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; background: #0f172a; color: #e2e8f0; padding: 24px; }
+    h1 { font-size: 20px; margin-bottom: 4px; }
+    .sub { color: #94a3b8; font-size: 13px; margin-bottom: 20px; }
+    .card { background: #1e293b; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+    .card h2 { font-size: 15px; margin-bottom: 12px; color: #cbd5e1; }
+    .conn { display: inline-block; padding: 4px 12px; border-radius: 999px; font-size: 13px; }
+    .conn.ok { background: #065f46; color: #6ee7b7; }
+    .conn.err { background: #7f1d1d; color: #fca5a5; }
+    .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+    .relay { border: 2px solid #334155; border-radius: 10px; padding: 14px; text-align: center; cursor: pointer; user-select: none; transition: all .15s; }
+    .relay.on { background: #14532d; border-color: #22c55e; }
+    .relay.off { background: #1e293b; border-color: #475569; }
+    .relay .name { font-size: 14px; margin-bottom: 6px; }
+    .relay .state { font-size: 12px; color: #94a3b8; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    button { background: #2563eb; color: #fff; border: none; border-radius: 8px; padding: 10px 16px; font-size: 14px; cursor: pointer; transition: background .15s; }
+    button:hover { background: #1d4ed8; }
+    button.warn { background: #b45309; }
+    button.warn:hover { background: #92400e; }
+    button.ghost { background: #334155; }
+    button.ghost:hover { background: #475569; }
+    .temp { font-size: 18px; font-weight: bold; min-width: 64px; text-align: center; }
+    .log { background: #0b1120; border-radius: 8px; padding: 10px; font-family: Consolas, monospace; font-size: 12px; height: 160px; overflow-y: auto; white-space: pre-wrap; color: #a5f3fc; }
+  </style>
+</head>
+<body>
+  <h1>智能家居语音控制台</h1>
+  <div class="sub">设备：ESP32-S3（OneNET 新版） &nbsp;|&nbsp; 产品 Fxk338hIHN &nbsp;|&nbsp; 经开放 API 下发 / 3s 轮询查询</div>
+
+  <div class="card">
+    <h2>连接状态 <span id="conn" class="conn err">未连接</span></h2>
+    <div class="row">
+      <button id="btnRefresh" class="ghost">立即刷新</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>设备在线状态：<span id="online">未知</span> &nbsp;|&nbsp; 语音唤醒：<span id="wake">未知</span></h2>
+    <div class="grid" id="relays">
+      <div class="relay off" data-ch="0"><div class="name">电灯</div><div class="state">--</div></div>
+      <div class="relay off" data-ch="1"><div class="name">插座</div><div class="state">--</div></div>
+      <div class="relay off" data-ch="2"><div class="name">继电器 2</div><div class="state">--</div></div>
+      <div class="relay off" data-ch="3"><div class="name">继电器 3</div><div class="state">--</div></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>外接 LED 控制（P3）</h2>
+    <div class="row">
+      <button id="ledToggle">LED 开/关</button>
+      <span id="ledState" class="temp">--</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>红外与场景</h2>
+    <div class="row">
+      <button id="irOn">空调开</button>
+      <button id="irOff" class="warn">空调关</button>
+      <span id="irPower" class="temp">--</span>
+      <button id="tempDown" class="ghost">温度 -</button>
+      <span id="temp" class="temp">-- ℃</span>
+      <button id="tempUp" class="ghost">温度 +</button>
+      <button id="sceneHome" class="ghost">回家模式</button>
+      <button id="sceneSleep" class="ghost">睡眠模式</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>日志</h2>
+    <div class="log" id="log"></div>
+  </div>
+
+  <script src="onenetApi.js"></script>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let latest = {};   // identifier -> 解析后的值
+    let pending = {};  // identifier -> {value, deadline}：乐观更新后待服务器确认的状态
+    let busy = false;
+
+    // 精确到毫秒的时间戳，便于定位端到端延迟（点击 -> 下发 -> 回读 -> 渲染）
+    function ts() {
+      const d = new Date();
+      const p = (n, l) => String(n).padStart(l, '0');
+      return p(d.getHours(), 2) + ':' + p(d.getMinutes(), 2) + ':' + p(d.getSeconds(), 2) + '.' + p(d.getMilliseconds(), 3);
+    }
+
+    function log(msg) {
+      const el = $('log');
+      const line = '[' + ts() + '] ' + msg;
+      el.textContent += line + '\n';
+      el.scrollTop = el.scrollHeight;
+      console.log(line); // 同步输出到浏览器控制台，便于 DevTools 查看/保存
+    }
+
+    function setConn(ok, text) {
+      const el = $('conn');
+      el.textContent = text;
+      el.className = 'conn ' + (ok ? 'ok' : 'err');
+    }
+
+    // 平台返回的 value 是字符串，按 data_type 转回实际类型
+    function parseVal(item) {
+      const v = item.value;
+      switch (item.data_type) {
+        case 'bool': return v === 'true';
+        case 'int32': case 'int64': case 'float': case 'double': return Number(v);
+        case 'enum': return Number(v);
+        default: return v;
+      }
+    }
+
+    function render() {
+      document.querySelectorAll('#relays .relay').forEach((el) => {
+        const ch = Number(el.dataset.ch);
+        const on = !!latest['dev_relay' + ch];
+        el.className = 'relay ' + (on ? 'on' : 'off');
+        el.querySelector('.state').textContent = on ? '开' : '关';
+      });
+
+      $('online').textContent =
+        latest.dev_online === true ? '在线' : (latest.dev_online === false ? '离线' : '未知');
+      $('wake').textContent =
+        latest.dev_wake === true ? '已唤醒' : (latest.dev_wake === false ? '待机' : '未知');
+
+      // 外接 LED（P3）与空调开关状态：随下方 3s 轮询自动刷新
+      const led = latest.dev_led;
+      $('ledState').textContent = (typeof led === 'boolean' ? (led ? '开' : '关') : '--');
+      const ir = latest.dev_ir_power;
+      $('irPower').textContent = (typeof ir === 'boolean' ? (ir ? '开' : '关') : '--');
+
+      const t = latest.dev_ir_temp;
+      $('temp').textContent = (typeof t === 'number' ? t : '--') + ' ℃';
+    }
+
+    async function refresh(reason) {
+      if (busy) return;
+      busy = true;
+      const t0 = performance.now();
+      try {
+        const list = await onenetQueryProperty();
+        const cost = Math.round(performance.now() - t0);
+        const map = {};
+        list.forEach((it) => { map[it.identifier] = parseVal(it); });
+        const first = Object.keys(latest).length === 0;
+        const now = Date.now();
+        const changes = [];
+        Object.keys(map).forEach((k) => {
+          const sv = map[k];
+          const p = pending[k];
+          if (p) {
+            if (sv === p.value) {
+              delete pending[k];              // 服务器已确认乐观值
+            } else if (now < p.deadline) {
+              map[k] = p.value;               // 确认窗口内：保持乐观值，避免闪烁回退
+              return;
+            } else {
+              delete pending[k];              // 超时未确认：接受服务器实际值
+            }
+          }
+          if (!first && latest[k] !== map[k]) changes.push(k + '=' + JSON.stringify(map[k]));
+        });
+        latest = map;
+        render();
+        setConn(true, '已连接');
+        const tag = first ? '首次查询' : (reason || '轮询');
+        log('[' + tag + '] 查询完成 耗时=' + cost + 'ms' + (first ? '，读到 ' + Object.keys(map).length + ' 个属性' : (changes.length ? '，变化：' + changes.join(', ') : '，无变化')));
+      } catch (e) {
+        setConn(false, '连接失败');
+        log('查询失败：' + e.message + ' 耗时=' + Math.round(performance.now() - t0) + 'ms');
+      } finally {
+        busy = false;
+      }
+    }
+
+    async function send(params, label) {
+      const t0 = performance.now();
+      // 乐观更新：先把目标状态画到界面，实现点击即反馈
+      const prev = {};
+      const now = Date.now();
+      Object.keys(params).forEach((k) => {
+        prev[k] = latest[k];
+        latest[k] = params[k];
+        pending[k] = { value: params[k], deadline: now + 3000 };
+      });
+      render();
+      log('下发' + (label ? '[' + label + ']' : '') + '：' + JSON.stringify(params) + '（已立即更新界面）');
+      try {
+        const r = await onenetSetProperty(params);
+        const cost = Math.round(performance.now() - t0);
+        if (r.code !== 0) {
+          Object.keys(prev).forEach((k) => { latest[k] = prev[k]; delete pending[k]; });
+          render();
+          log('下发失败 code=' + r.code + ' msg=' + (r.msg || '') + ' 耗时=' + cost + 'ms，已回滚界面');
+          return;
+        }
+        log('下发接口返回成功 耗时=' + cost + 'ms，稍后回读确认');
+        setTimeout(() => refresh('下发后回读确认'), 800); // 快速确认一次，窗口内不会闪烁
+      } catch (e) {
+        Object.keys(prev).forEach((k) => { latest[k] = prev[k]; delete pending[k]; });
+        render();
+        log('下发异常：' + e.message + ' 耗时=' + Math.round(performance.now() - t0) + 'ms，已回滚界面');
+      }
+    }
+
+    // 继电器点击切换
+    document.querySelectorAll('#relays .relay').forEach((el) => {
+      el.addEventListener('click', () => {
+        const ch = Number(el.dataset.ch);
+        const key = 'dev_relay' + ch;
+        const cur = !!latest[key];
+        const p = {}; p[key] = !cur;
+        const name = el.querySelector('.name').textContent;
+        send(p, name + (cur ? ' 开→关' : ' 关→开'));
+      });
+    });
+
+    $('ledToggle').addEventListener('click', () => send({ dev_led: !latest.dev_led }, 'LED ' + (latest.dev_led ? '开→关' : '关→开')));
+    $('irOn').addEventListener('click', () => send({ dev_ir_power: true }, '空调开'));
+    $('irOff').addEventListener('click', () => send({ dev_ir_power: false }, '空调关'));
+    $('tempUp').addEventListener('click', () => {
+      const cur = typeof latest.dev_ir_temp === 'number' ? latest.dev_ir_temp : 16;
+      send({ dev_ir_temp: Math.min(30, cur + 1) }, '温度 +');
+    });
+    $('tempDown').addEventListener('click', () => {
+      const cur = typeof latest.dev_ir_temp === 'number' ? latest.dev_ir_temp : 16;
+      send({ dev_ir_temp: Math.max(16, cur - 1) }, '温度 -');
+    });
+    $('sceneHome').addEventListener('click', () => send({ dev_scene: 1 }, '回家模式'));
+    $('sceneSleep').addEventListener('click', () => send({ dev_scene: 2 }, '睡眠模式'));
+    $('btnRefresh').addEventListener('click', () => refresh('手动刷新'));
+
+    refresh();
+    setInterval(() => refresh(), 3000);
+  </script>
+</body>
+</html>
